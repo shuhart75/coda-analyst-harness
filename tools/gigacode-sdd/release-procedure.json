@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "coda-release-prepare",
+  "aliases": ["Подготовь запуск актуализации релиза"],
+  "script": "release-procedure.py",
+  "start": "config",
+  "operations": {
+    "config": {"title": "Проверить конфигурацию SberTrack", "mode": "write"},
+    "save-config": {"title": "Сохранить ответ по конфигурации", "mode": "write"},
+    "scope": {"title": "Уточнить релиз для актуализации", "mode": "read"},
+    "resume": {"title": "Проверить сохранённый запуск релиза", "mode": "read"},
+    "choose-run": {"title": "Проверить выбранный запуск релиза", "mode": "read"},
+    "begin": {"title": "Открыть запуск актуализации релиза", "mode": "write"}
+  }
+}

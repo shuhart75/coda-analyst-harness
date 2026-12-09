@@ -208,3 +208,91 @@ class AdapterTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ReleaseProcedureTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='release procedure state ')
+        self.addCleanup(temporary.cleanup)
+        self.state = Path(temporary.name).resolve()
+        self.script = ROOT/'tools/gigacode-sdd/release-procedure.py'
+        self.env = {**os.environ, 'ANALYST_HARNESS_STATE_ROOT': str(self.state)}
+        self.release = 'RSCON-8083'
+        self.scope = ['--scope-kind', 'release', '--scope-provider', 'sbertrek',
+                      '--scope-id', self.release, '--intent', 'update-planning']
+        self.manifest = json.loads(self.script.with_suffix('.json').read_text(encoding='utf-8'))
+        self.description, = self.manifest['aliases']
+        self.config = self.state/'tracker-config.json'
+        self.config.write_text(json.dumps({
+            'schema_version': 5, 'primary_provider': 'sbertrek', 'setup_complete': True,
+            'projects': {'sbertrek': ['RSCON']}, 'development_issue_types': ['story', 'task'],
+            'participants': {'sbertrek': {}},
+            'status_rules': {'sbertrek': {'completed': ['done'], 'excluded': ['cancelled']}},
+        }), encoding='utf-8')
+
+    def tracker(self, *args):
+        process = subprocess.run([sys.executable, '-B', str(ROOT/'scripts/trackerctl.py'), *args],
+                                 cwd=ROOT, env=self.env, capture_output=True, encoding='utf-8', timeout=30)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        return json.loads(process.stdout)
+
+    def operation(self, name, cursor=None, answer=None, method='execute'):
+        mode = 'read' if method == 'reconcile' else self.manifest['operations'][name]['mode']
+        request = dict(operation=name, cursor=cursor, answer=answer, method=method, mode=mode,
+                       version=1, procedure=self.manifest['id'], operation_id='a'*32,
+                       assignment={'description': self.description, 'project': str(ROOT)})
+        process = subprocess.run([sys.executable, '-I', '-S', '-B', '-X', 'utf8', str(self.script)],
+                                 input=json.dumps(request), cwd=ROOT, env=self.env,
+                                 capture_output=True, encoding='utf-8', timeout=30)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return json.loads(process.stdout)
+
+    def test_archive_allows_new_release_and_interrupted_begin_reuses_it(self):
+        old = self.tracker('begin', *self.scope, '--label', self.release, '--scope-source', 'fixture')
+        old_run_id = old['run_id']
+        self.tracker('abandon-run', '--run-id', old_run_id, '--reason', 'fixture', '--analyst-confirmed')
+        archive = self.state/'tracker-runs'/old_run_id/'run.json'
+        original = archive.read_bytes()
+
+        self.assertEqual(self.operation('config')['next'], 'scope')
+        self.assertEqual(self.operation('scope')['next'], 'resume')
+        missing = self.operation('resume', answer=self.release)
+        self.assertEqual((missing['status'], missing['next']), ('advance', 'begin'))
+        started = self.operation('begin', missing['cursor'])
+        self.assertEqual(started['status'], 'complete', started)
+        marker = json.loads((self.state/'tracker-active-run.json').read_text(encoding='utf-8'))
+        current = marker['run_id']
+        self.assertNotEqual(old_run_id, current)
+        self.assertIn(current, started['message'])
+        self.assertIn('collect-tracker-data', started['message'])
+        recovered = self.operation('begin', missing['cursor'], method='reconcile')
+        self.assertEqual(recovered['status'], 'complete', recovered)
+        self.assertIn(current, recovered['message'])
+        existing = self.operation('resume', answer=self.release)
+        self.assertIn(current, existing['message'])
+        self.assertEqual(len(list((self.state/'tracker-runs').iterdir())), 2)
+        self.assertEqual(archive.read_bytes(), original)
+
+    def test_active_run_for_another_release_blocks_without_abandoning_it(self):
+        existing = self.tracker('begin', *self.scope, '--label', self.release, '--scope-source', 'fixture')
+        other = self.operation('resume', answer='RSCON-9999')
+        self.assertEqual(other['next'], 'begin')
+        result = self.operation('begin', other['cursor'])
+        self.assertEqual(result['status'], 'blocked', result)
+        self.assertIn(existing['run_id'], result['message'])
+        self.assertEqual(self.operation('begin', other['cursor'], method='reconcile')['status'], 'blocked')
+        self.assertEqual(len(list((self.state/'tracker-runs').iterdir())), 1)
+
+    def test_configuration_question_and_saved_answer_precede_scope(self):
+        config = json.loads(self.config.read_text(encoding='utf-8'))
+        config['setup_complete'] = False
+        self.config.write_text(json.dumps(config), encoding='utf-8')
+        stopped = self.operation('config')
+        self.assertEqual(stopped['status'], 'question')
+        self.assertEqual(stopped['message'], 'Подтверждаете сохранённую базовую настройку SberTrek?')
+        self.assertEqual(self.operation('save-config', stopped['cursor'], 'да', 'reconcile')['status'], 'retry')
+        saved = self.operation('save-config', stopped['cursor'], 'да')
+        self.assertEqual(saved['next'], 'scope')
+        recovered = self.operation('save-config', stopped['cursor'], 'да', 'reconcile')
+        self.assertEqual(recovered['next'], 'scope')
+        self.assertFalse((self.state/'tracker-runs').exists())
