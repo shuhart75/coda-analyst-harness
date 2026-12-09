@@ -362,7 +362,7 @@ class ReleaseCollectionTests(unittest.TestCase):
         verified = route(dict(operation='verify', cursor=fan_out['cursor'], items=items))
         self.assertEqual(verified['status'], 'complete')
         self.assertIn('2 из 2', verified['message'])
-        with self.assertRaisesRegex(ValueError, 'набoр|набор'):
+        with self.assertRaisesRegex(ValueError, 'набор'):
             route(dict(operation='verify', cursor=fan_out['cursor'], items=items[:-1]))
         (Path(items[0]['work_dir'])/'response.raw').write_text(history, encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'исходные файлы'):

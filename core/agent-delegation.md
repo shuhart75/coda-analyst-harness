@@ -23,7 +23,8 @@ Avoid delegating:
 - the exact next step when the main agent is blocked on that answer.
 - tracker reading, MCP calls, response import and cross-provider reconciliation.
 
-Under `direct-tracker-v1` the main agent follows
+Tracker work is never delegated to general-purpose subagents. Under
+`direct-tracker-v1` the main agent follows
 the single machine-returned `next_action` from `trackerctl.py`. This avoids a
 second orchestration state and guarantees that one user request owns one run.
 
