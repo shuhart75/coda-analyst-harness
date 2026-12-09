@@ -343,8 +343,12 @@ class ReleaseCollectionTests(unittest.TestCase):
         return result, {'id': item_id, 'result': result.get('result'), 'work_dir': str(folder)}
 
     def members(self):
-        result, item = self.collect('members', self.release, json.dumps([dict(key=key) for key in self.keys]))
+        exported = json.dumps([dict(key=key) for key in self.keys], indent=2)
+        envelope = json.dumps({'result': [{'type': 'text', 'text': exported}]})
+        raw = envelope + '\n' + exported + '\n'
+        result, item = self.collect('members', self.release, [{'type': 'text', 'text': raw}])
         self.assertEqual(result['status'], 'collected')
+        self.assertEqual((Path(item['work_dir'])/'response.raw').read_bytes(), raw.encode())
         return item
 
     def test_release_scope_and_join_use_exact_accepted_items(self):
@@ -404,6 +408,14 @@ class ReleaseCollectionTests(unittest.TestCase):
             validate(json.dumps([dict(key=f'TRACK-{index}') for index in range(1, 51)]).encode(), 'members')
         with self.assertRaisesRegex(ValueError, 'дополнительного чтения'):
             validate(b'History (0 entries, page 0, has_next: True)', 'history')
+
+    def test_export_with_different_trailing_cards_is_rejected(self):
+        cards = [{'key': key} for key in self.keys]
+        envelope = json.dumps({'result': [{'type': 'text', 'text': json.dumps(cards)}]})
+        cards[0]['key'] = 'OTHER-1'
+        raw = (envelope + '\n' + json.dumps(cards)).encode()
+        with self.assertRaisesRegex(ValueError, 'неподтверждённый остаток'):
+            self.probe['validate_payload'](raw, 'members')
 
 
 if __name__ == '__main__':

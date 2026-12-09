@@ -68,22 +68,35 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def single_text_block(value):
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+        block = value[0]
+        if block.get('type') == 'text' and isinstance(block.get('text'), str):
+            return block['text']
+    return None
+
+
 def unwrap(value):
     """Extract the text payload while retaining the original bytes separately."""
     for _ in range(8):
         if isinstance(value, list):
-            if len(value) == 1 and isinstance(value[0], dict) and value[0].get('type') == 'text':
-                value = value[0].get('text')
+            text = single_text_block(value)
+            if text is not None:
+                value = text
                 continue
             return value
         if isinstance(value, dict) and 'result' in value:
             value = value['result']
             continue
         if isinstance(value, str) and value.lstrip().startswith(('[', '{')):
-            decoded, end = json.JSONDecoder().raw_decode(value.lstrip())
-            trailing = value.lstrip()[end:].strip()
-            if trailing and trailing != str(unwrap(decoded)).strip():
-                raise ValueError('Ответ MCP содержит неподтверждённый остаток после JSON.')
+            source = value.lstrip()
+            decoded, end = json.JSONDecoder().raw_decode(source)
+            trailing = source[end:].strip()
+            if trailing:
+                # GigaCode may append the text block verbatim after the JSON envelope.
+                embedded = single_text_block(decoded.get('result') if isinstance(decoded, dict) else decoded)
+                if embedded is None or trailing != embedded.strip():
+                    raise ValueError('Ответ MCP содержит неподтверждённый остаток после JSON.')
             value = decoded
             continue
         return value
@@ -91,9 +104,9 @@ def unwrap(value):
 
 
 def full_response(content, call_id):
-    if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict):
-        if content[0].get('type') == 'text':
-            content = content[0].get('text')
+    text = single_text_block(content)
+    if text is not None:
+        content = text
     if isinstance(content, str):
         if content.startswith('<persisted-output>'):
             match = re.match(r'<persisted-output>\r?\n[^\r\n]*Full output saved to: ([^\r\n]+)\r?\n'
