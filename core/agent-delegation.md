@@ -23,9 +23,18 @@ Avoid delegating:
 - the exact next step when the main agent is blocked on that answer.
 - tracker reading, MCP calls, response import and cross-provider reconciliation.
 
-Tracker work is never delegated. Under `direct-tracker-v1` the main agent follows
+Tracker work is never delegated to general-purpose subagents. Under
+`direct-tracker-v1` the main agent follows
 the single machine-returned `next_action` from `trackerctl.py`. This avoids a
 second orchestration state and guarantees that one user request owns one run.
+
+Зарегистрированное веб-поручение «Проверь параллельный сбор истории релиза»
+проверяет чтение отдельно от применения. Координатор проверяет настройку,
+получает точный ключ релиза и составляет очередь только из ключей в ответе
+на запрос состава этого релиза. Каждая операция чтения истории получает
+один такой ключ и вызывает SberTrack в отдельной сессии. Координатор проверяет
+исходные ответы и квитанции. Импорт, сверка владения и запись в аналитику
+остаются в штатном процессе актуализации.
 
 ## Ownership rules
 

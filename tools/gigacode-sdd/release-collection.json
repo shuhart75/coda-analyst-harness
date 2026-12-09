@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "id": "coda-release-collection",
+  "aliases": ["Проверь параллельный сбор истории релиза"],
+  "script": "release-collection.py",
+  "start": "config",
+  "workers": 2,
+  "read_timeout": 150,
+  "operations": {
+    "config": {"title": "Проверить конфигурацию SberTrack", "mode": "write"},
+    "save-config": {"title": "Сохранить ответ по конфигурации", "mode": "write"},
+    "scope": {"title": "Ограничить сбор одним релизом", "mode": "read"},
+    "read-members": {"title": "Прочитать состав релиза", "mode": "read"},
+    "fan-out": {"title": "Подготовить параллельное чтение истории", "mode": "read"},
+    "read-history": {"title": "Прочитать историю карточки", "mode": "read"},
+    "verify": {"title": "Проверить сохранённые ответы", "mode": "read"}
+  }
+}

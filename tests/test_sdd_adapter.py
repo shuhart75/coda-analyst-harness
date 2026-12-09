@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -206,10 +207,6 @@ class AdapterTests(unittest.TestCase):
                 replace.assert_not_called()
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class ReleaseProcedureTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='release procedure state ')
@@ -296,3 +293,118 @@ class ReleaseProcedureTests(unittest.TestCase):
         recovered = self.operation('save-config', stopped['cursor'], 'да', 'reconcile')
         self.assertEqual(recovered['next'], 'scope')
         self.assertFalse((self.state/'tracker-runs').exists())
+
+
+class ReleaseCollectionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='release collection ')
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name).resolve()
+        script = ROOT/'tools/gigacode-sdd/release-collection.py'
+        self.probe = runpy.run_path(str(script))
+        self.manifest = json.loads(script.with_suffix('.json').read_text(encoding='utf-8'))
+        self.release = 'TRACK-42'
+        self.keys = ['TRACK-1', 'TRACK-2']
+
+    def stream(self, kind, key, content, *, denied=False, error=False, change_args=False):
+        operation, arguments = self.probe['call_spec'](kind, key)
+        if change_args:
+            arguments['key'] = 'OTHER-1'
+        session = 'session-'+key
+        call = dict(type='tool_use', id='call_x', name='tool_call',
+                    input=dict(name=f'mcp__sbertrack-mcp-server__{operation}_dynamic', arguments=arguments))
+        response = dict(type='tool_result', tool_use_id='call_x', is_error=error, content=content)
+        records = [dict(type='system', session_id=session), dict(message=dict(content=[call])),
+                   dict(message=dict(content=[response])),
+                   dict(type='result', session_id=session, is_error=error,
+                        subtype='error' if error else 'success', permission_denials=['x'] if denied else [])]
+        return ''.join(json.dumps(row, ensure_ascii=False)+'\n' for row in records).encode('utf-8')
+
+    def collect(self, kind, key, raw, **options):
+        item_id = ('release-' if kind == 'members' else 'history-')+key
+        folder = self.folder/item_id
+        folder.mkdir()
+        stream = self.stream(kind, key, raw, **options)
+        invoked = []
+
+        def run(command, **kwargs):
+            self.assertEqual(command[1:5], ['--output-format', 'stream-json', '--approval-mode', 'plan'])
+            self.assertNotIn('--resume', command)
+            self.assertIn(key.encode(), kwargs['input'])
+            kwargs['stdout'].write(stream)
+            invoked.append(command)
+            return subprocess.CompletedProcess(command, int(options.get('error', False)))
+
+        function = self.probe['read_item']
+        with patch.dict(function.__globals__, find_cli=lambda: 'fixture-gigacode'), patch.object(subprocess, 'run', run):
+            result = function(dict(cursor=dict(key=key), item=item_id, work_dir=str(folder)), kind)
+        self.assertEqual(len(invoked), 1)
+        self.assertEqual((folder/'stdout.jsonl').read_bytes(), stream)
+        return result, {'id': item_id, 'result': result.get('result'), 'work_dir': str(folder)}
+
+    def members(self):
+        result, item = self.collect('members', self.release, json.dumps([dict(key=key) for key in self.keys]))
+        self.assertEqual(result['status'], 'collected')
+        return item
+
+    def test_release_scope_and_join_use_exact_accepted_items(self):
+        route = self.probe['route']
+        invalid = route(dict(operation='scope', cursor=None, answer='TRACK-42 OR ALL'))
+        self.assertEqual(invalid['status'], 'question')
+        scoped = route(dict(operation='scope', cursor=None, answer='track-42'))
+        self.assertEqual(scoped['items'][0]['cursor'], {'key': self.release})
+        fan_out = route(dict(operation='fan-out', cursor=scoped['cursor'], items=[self.members()]))
+        self.assertEqual([item['cursor']['key'] for item in fan_out['items']], self.keys)
+        history = 'History (0 entries, page 0, has_next: False)\n'
+        mcp = json.dumps({'result': [{'type': 'text', 'text': history}]}) + '\n' + history
+        items = [self.collect('history', key, [{'type': 'text', 'text': mcp}])[1] for key in self.keys]
+        self.assertEqual((Path(items[0]['work_dir'])/'response.raw').read_bytes(), mcp.encode())
+        verified = route(dict(operation='verify', cursor=fan_out['cursor'], items=items))
+        self.assertEqual(verified['status'], 'complete')
+        self.assertIn('2 из 2', verified['message'])
+        with self.assertRaisesRegex(ValueError, 'набор'):
+            route(dict(operation='verify', cursor=fan_out['cursor'], items=items[:-1]))
+        (Path(items[0]['work_dir'])/'response.raw').write_text(history, encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'исходные файлы'):
+            route(dict(operation='verify', cursor=fan_out['cursor'], items=items))
+
+    def test_gigacode_spilled_response_is_read_in_full_and_checked(self):
+        data = b'{"result":[{"type":"text", "text":"History (0 entries, page 0, has_next: False)"}]}\n'
+        path = self.folder/'.gigacode/tmp/project/tool-results/call_x.txt'
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+        marker = ('<persisted-output>\nOutput too large. Full output saved to: '+str(path)
+                  +'\nFull output sha256: '+self.probe['sha'](data)+'\n\nPreview: incomplete')
+        with patch.object(Path, 'home', return_value=self.folder):
+            result, item = self.collect('history', self.keys[0], marker)
+            self.assertEqual(result['status'], 'collected')
+            self.assertEqual((Path(item['work_dir'])/'response.raw').read_bytes(), data)
+            path.write_bytes(data+b'tampered')
+            with self.assertRaisesRegex(ValueError, 'Контрольная сумма'):
+                self.probe['full_response'](marker, 'call_x')
+            with self.assertRaisesRegex(ValueError, 'вне каталога'):
+                self.probe['full_response'](marker, 'call_other')
+
+    def test_rate_limit_only_retries_when_mcp_returns_delay(self):
+        error = json.dumps({'status': 429, 'headers': {'Retry-After': '12'}})
+        result, _ = self.collect('history', self.keys[0], error, error=True)
+        self.assertEqual((result['status'], result['retry_after']), ('deferred', 12))
+        with self.assertRaisesRegex(ValueError, 'завершил чтение с ошибкой'):
+            self.collect('history', self.keys[1], '{"status":429}', error=True)
+
+    def test_permission_denial_and_out_of_scope_call_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'отказе в доступе'):
+            self.collect('history', self.keys[0], '{"status":429,"retry_after":0}', error=True, denied=True)
+        with self.assertRaisesRegex(ValueError, 'вне заданной операции'):
+            self.collect('history', self.keys[1], 'irrelevant', change_args=True)
+
+    def test_capped_membership_and_paginated_history_do_not_pass(self):
+        validate = self.probe['validate_payload']
+        with self.assertRaisesRegex(ValueError, 'границе выдачи'):
+            validate(json.dumps([dict(key=f'TRACK-{index}') for index in range(1, 51)]).encode(), 'members')
+        with self.assertRaisesRegex(ValueError, 'дополнительного чтения'):
+            validate(b'History (0 entries, page 0, has_next: True)', 'history')
+
+
+if __name__ == '__main__':
+    unittest.main()
