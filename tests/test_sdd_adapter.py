@@ -306,7 +306,7 @@ class ReleaseCollectionTests(unittest.TestCase):
         self.release = 'TRACK-42'
         self.keys = ['TRACK-1', 'TRACK-2']
 
-    def stream(self, kind, key, content, *, denied=False, error=False, change_args=False):
+    def stream(self, kind, key, content, *, denied=False, error=False, change_args=False, trailing=()):
         operation, arguments = self.probe['call_spec'](kind, key)
         if change_args:
             arguments['key'] = 'OTHER-1'
@@ -316,6 +316,7 @@ class ReleaseCollectionTests(unittest.TestCase):
         response = dict(type='tool_result', tool_use_id='call_x', is_error=error, content=content)
         records = [dict(type='system', session_id=session), dict(message=dict(content=[call])),
                    dict(message=dict(content=[response])),
+                   *(dict(message=dict(content=[part])) for part in trailing),
                    dict(type='result', session_id=session, is_error=error,
                         subtype='error' if error else 'success', permission_denials=['x'] if denied else [])]
         return ''.join(json.dumps(row, ensure_ascii=False)+'\n' for row in records).encode('utf-8')
@@ -401,6 +402,24 @@ class ReleaseCollectionTests(unittest.TestCase):
             self.collect('history', self.keys[0], '{"status":429,"retry_after":0}', error=True, denied=True)
         with self.assertRaisesRegex(ValueError, 'вне заданной операции'):
             self.collect('history', self.keys[1], 'irrelevant', change_args=True)
+
+    def test_no_active_goal_after_history_preserves_read(self):
+        raw = 'History (0 entries, page 0, has_next: False)\n'
+        call = dict(type='tool_use', name='update_goal', id='call_goal',
+                    input=dict(status='complete', reason='Fixture finished'))
+        denied = dict(type='tool_result', tool_use_id='call_goal', is_error=True,
+                      content='No active Goal is available for this turn')
+        result, _ = self.collect('history', self.keys[0], raw, trailing=(call, denied))
+        self.assertEqual(result['status'], 'collected')
+
+        operation, args = self.probe['call_spec']('history', self.keys[1])
+        path = self.folder/'goal.jsonl'
+        success = dict(denied, is_error=False, content='Goal updated')
+        for trailing in ((call, success), (call,), (call, denied, denied)):
+            with self.subTest(trailing=trailing):
+                path.write_bytes(self.stream('history', self.keys[1], raw, trailing=trailing))
+                with self.assertRaisesRegex(ValueError, 'update_goal'):
+                    self.probe['source_result'](path, operation, args)
 
     def test_capped_membership_and_paginated_history_do_not_pass(self):
         validate = self.probe['validate_payload']
